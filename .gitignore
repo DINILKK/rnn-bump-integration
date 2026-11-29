@@ -183,6 +183,7 @@ dmypy.json
 # pytype static type analyzer
 .pytype/
 
+RnnBump/
 # Cython debug symbols
 cython_debug/
 
