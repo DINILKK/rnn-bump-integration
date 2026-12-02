@@ -14,6 +14,7 @@ Usage (from the repo root, venv active):
     python -m src.launch_sweep --sigmas 0 MID HIGH --dry-run       # print the job plan only
     python -m src.launch_sweep --sigmas 0 MID HIGH                 # run (3 parallel workers)
     python -m src.launch_sweep --sigmas 0 --seeds 0 --steps 300    # quick smoke test
+    python -m src.launch_sweep --sigmas 1.7 4.9 --bounded          # bounded activation -> runs/bounded/
 """
 import argparse
 import os
@@ -23,14 +24,12 @@ import sys
 import threading
 import time
 
-from src.train import TRAIN_CONFIG, _parse_seeds, load_run, run_path
-
-LOG_DIR = os.path.join(TRAIN_CONFIG["out_dir"], "logs")
+from src.train import BOUNDED_OUT_DIR, TRAIN_CONFIG, _parse_seeds, load_run, run_path
 
 
-def is_done(sig, seed, steps, lr=TRAIN_CONFIG["lr"]):
+def is_done(sig, seed, steps, out_dir, lr=TRAIN_CONFIG["lr"]):
     """True if a checkpoint with the same number of steps and lr exists (same test as train.py)."""
-    path = run_path(sig, seed)
+    path = run_path(sig, seed, out_dir)
     if not os.path.exists(path):
         return False
     cfg = load_run(path)[1]["train_config"]
@@ -42,15 +41,15 @@ def build_jobs(sigmas, seeds):
     return [(sig, s) for s in seeds for sig in sigmas]
 
 
-def worker(wid, jobs, steps, lock, done):
+def worker(wid, jobs, steps, lock, done, out_dir, bounded):
     """Take jobs from the shared queue until it is empty; one subprocess at a time."""
     while True:
         try:
             sig, seed = jobs.get_nowait()
         except queue.Empty:
             return
-        log = os.path.join(LOG_DIR, f"sigma{sig:g}_seed{seed}.log")
-        if is_done(sig, seed, steps):
+        log = os.path.join(out_dir, "logs", f"sigma{sig:g}_seed{seed}.log")
+        if is_done(sig, seed, steps, out_dir):
             # Decide BEFORE opening the log: opening it with "w" would erase the finished run's log
             # (bug fixed Dec 2: the first restart overwrote the logs of seeds 0-17; histories are in the .pt files).
             with lock:
@@ -58,7 +57,7 @@ def worker(wid, jobs, steps, lock, done):
                 print(f"[worker {wid}] sigma {sig:g} seed {seed:2d}: skip (finished checkpoint exists)", flush=True)
             continue
         cmd = [sys.executable, "-u", "-m", "src.train", "--seed", str(seed), "--sigma", str(sig),
-               "--steps", str(steps)]
+               "--steps", str(steps)] + (["--bounded"] if bounded else [])
         t0 = time.time()
         with open(log, "w") as f:
             code = subprocess.call(cmd, stdout=f, stderr=subprocess.STDOUT)
@@ -76,26 +75,28 @@ def main():
     p.add_argument("--workers", type=int, default=3)
     p.add_argument("--steps", type=int, default=TRAIN_CONFIG["n_steps"])
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--bounded", action="store_true", help="bounded activation (Dec 2 r_max rule) -> runs/bounded/")
     args = p.parse_args()
+    out_dir = BOUNDED_OUT_DIR if args.bounded else TRAIN_CONFIG["out_dir"]
 
     jobs_list = build_jobs(args.sigmas, _parse_seeds(args.seeds))
-    existing = [j for j in jobs_list if os.path.exists(run_path(*j))]
+    existing = [j for j in jobs_list if os.path.exists(run_path(*j, out_dir))]
     print(f"{len(jobs_list)} jobs: sigmas {args.sigmas} x seeds {args.seeds}, {args.steps} steps, "
-          f"{args.workers} parallel workers")
+          f"{args.workers} parallel workers, {'BOUNDED' if args.bounded else 'softplus'} -> {out_dir}/")
     print(f"{len(existing)} checkpoints already exist (train.py skips them if steps and lr match; "
           f"otherwise they are RETRAINED and overwritten)")
     if args.dry_run:
         for j in jobs_list[:6]:
-            print(f"  e.g. sigma {j[0]:g} seed {j[1]} -> {run_path(*j)}")
+            print(f"  e.g. sigma {j[0]:g} seed {j[1]} -> {run_path(*j, out_dir)}")
         return
 
-    os.makedirs(LOG_DIR, exist_ok=True)
+    os.makedirs(os.path.join(out_dir, "logs"), exist_ok=True)
     jobs = queue.Queue()
     for j in jobs_list:
         jobs.put(j)
     lock, done = threading.Lock(), []
     t0 = time.time()
-    threads = [threading.Thread(target=worker, args=(w, jobs, args.steps, lock, done), daemon=True)
+    threads = [threading.Thread(target=worker, args=(w, jobs, args.steps, lock, done, out_dir, args.bounded), daemon=True)
                for w in range(args.workers)]
     for t in threads:
         t.start()

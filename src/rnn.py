@@ -2,7 +2,8 @@
 
 Dynamics (PROJECT_PLAN section 4), Euler-discretized with alpha = dt / tau:
     x_{t+1} = x_t + alpha * (-x_t + W_rec r_t + W_in u_t + b) + sqrt(2 alpha) * sigma * xi_t
-    r_t     = softplus(x_t)                       (firing rates, always >= 0)
+    r_t     = softplus(x_t)                       (firing rates, always >= 0; default)
+         or = r_max * tanh(softplus(x_t) / r_max) (BOUNDED option, Dec 2: same near 0, never above r_max)
     y_t     = W_out r_t + b_out                   (2-D output: (cos, sin) in doubled-angle space)
 
 Noise is injected into the state x (outside the nonlinearity). The sqrt(2 alpha) factor
@@ -26,11 +27,40 @@ RNN_CONFIG = dict(
     n_out=2,          # (cos, sin) of the doubled-angle estimate
     g_rec=0.9,        # W_rec init: N(0, g^2 / N). Our choice (init scale is on the Later list).
     w_in_std=1.0,     # W_in init: N(0, w_in_std^2). Our choice.
+    activation="softplus",   # "softplus" (default, all Week 2-3 networks) or "bounded"
+    r_max=None,              # ceiling of the bounded activation (only used if activation == "bounded")
 )
+
+# r_max rule (fixed Dec 2, BEFORE any bounded network was trained; no retuning afterwards):
+#   r_max(sigma) = median over that sigma's softplus networks (10k steps) of the 99th-percentile firing rate under
+#   training conditions (250 ms frames, sigma_eval = sigma_train, 500 trials, seed 7001; src.rate_stats).
+#   Below the rates the softplus networks reached (their maxima: 362-568 at 1.7, 619-927 at 4.9), so the ceiling bites.
+#   One value per sigma because the sigma 4.9 networks fire ~1.8x faster than the sigma 1.7 ones.
+R_MAX_RULE = {1.7: 190.23, 4.9: 335.83}
+
+
+def bounded_config(sigma, cfg=RNN_CONFIG):
+    """RNN config of the bounded condition at training noise sigma (r_max from R_MAX_RULE)."""
+    assert sigma in R_MAX_RULE, f"no r_max rule for sigma {sigma}; the bounded condition is sigma 1.7 and 4.9 only"
+    return dict(cfg, activation="bounded", r_max=R_MAX_RULE[sigma])
+
+
+def rate_fn(x, cfg):
+    """Firing rate from state x. Old checkpoints have no 'activation' key -> softplus.
+
+    Bounded: smooth (a hard clip would have zero gradient above the ceiling), equal to softplus for
+    rates << r_max (relative difference ~ (rate / r_max)^2 / 3), monotonic, and always < r_max.
+    """
+    act = cfg.get("activation", "softplus")
+    if act == "softplus":
+        return F.softplus(x)
+    if act == "bounded":
+        return cfg["r_max"] * torch.tanh(F.softplus(x) / cfg["r_max"])
+    raise ValueError(f"unknown activation {act!r}")
 
 
 class LeakyRNN(nn.Module):
-    """Vanilla leaky rate RNN with softplus rates and additive state noise."""
+    """Vanilla leaky rate RNN with softplus (or bounded) rates and additive state noise."""
 
     def __init__(self, cfg=RNN_CONFIG, seed=0):
         super().__init__()
@@ -61,7 +91,7 @@ class LeakyRNN(nn.Module):
         noise_scale = np.sqrt(2.0 * self.alpha) * sigma
         xs = []
         for t in range(T):
-            r = F.softplus(x)
+            r = rate_fn(x, self.cfg)
             drive = r @ self.W_rec.T + u[:, t] @ self.W_in.T + self.b
             x = x + self.alpha * (-x + drive)
             if sigma > 0:
@@ -69,7 +99,7 @@ class LeakyRNN(nn.Module):
                 x = x + noise_scale * xi
             xs.append(x)
         x_all = torch.stack(xs, dim=1)
-        r_all = F.softplus(x_all)
+        r_all = rate_fn(x_all, self.cfg)
         y_all = r_all @ self.W_out.T + self.b_out
         return dict(x=x_all, r=r_all, y=y_all)
 
@@ -157,11 +187,44 @@ def _self_test():
     loss0, loss_end = np.mean(losses[:20]), np.mean(losses[-20:])
     assert loss_end < 0.75, (loss0, loss_end)
 
+    # 6) Default unchanged: the default config, and an OLD config without the new keys, give exactly softplus.
+    xg = torch.linspace(-20, 2000, 5001)
+    old_cfg = {k: v for k, v in RNN_CONFIG.items() if k not in ("activation", "r_max")}
+    assert torch.equal(rate_fn(xg, RNN_CONFIG), F.softplus(xg)) and torch.equal(rate_fn(xg, old_cfg), F.softplus(xg))
+    o1 = LeakyRNN(seed=2)(u, sigma=0.1, noise_gen=torch.Generator().manual_seed(9))["y"]
+    o2 = LeakyRNN(old_cfg, seed=2)(u, sigma=0.1, noise_gen=torch.Generator().manual_seed(9))["y"]
+    assert torch.equal(o1, o2)
+
+    # 7) Bounded activation: never above r_max, ~softplus far below it, monotonic, gradient > 0 everywhere.
+    for sg, rm in R_MAX_RULE.items():
+        bc = bounded_config(sg)
+        xb = torch.linspace(-20, 20 * rm, 20001, requires_grad=True)
+        rb = rate_fn(xb, bc)
+        sp = F.softplus(xb)
+        assert (rb <= rm).all() and (rb >= 0).all() and (rb.diff() >= 0).all()
+        low = sp < 0.05 * rm
+        assert ((sp[low] - rb[low]) / sp[low]).max() < 1e-3                       # theory: (0.05)^2 / 3 = 8e-4
+        assert abs(rate_fn(torch.tensor(1e9), bc).item() - rm) < 1e-3 * rm          # approaches the ceiling
+        g, = torch.autograd.grad(rb.sum(), xb)
+        assert (g[xb.detach() < 3 * rm] > 0).all()                                 # trainable well past the ceiling
+    # Same seed -> identical initial weights as the softplus network (paired comparison), different rates.
+    nb = LeakyRNN(bounded_config(1.7), seed=0)
+    assert torch.equal(nb.W_rec, LeakyRNN(seed=0).W_rec)
+    with torch.no_grad():
+        nb.b.fill_(1e4)                                                            # force huge states
+    assert nb(u)["r"].max().item() <= R_MAX_RULE[1.7] + 1e-3
+    try:
+        bounded_config(0.1)
+        raise AssertionError("bounded_config must refuse sigma without a rule")
+    except AssertionError as e:
+        assert "no r_max rule" in str(e), e
+
     print("rnn.py: all checks passed")
     print(f"  alpha = dt/tau = {net.alpha}")
     print(f"  noise SD of x: empirical {sd_emp:.4f}, theory {sd_theory:.4f} (sigma = {sigma})")
     print(f"  fit 64 fixed trials: loss (20-step avg) {loss0:.3f} -> {loss_end:.3f} in 150 steps "
           f"(chance = 1.0, pass < 0.75)")
+    print(f"  default activation = softplus (old checkpoints unchanged); bounded r_max rule: {R_MAX_RULE}")
 
 
 if __name__ == "__main__":

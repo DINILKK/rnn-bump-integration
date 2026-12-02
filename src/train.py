@@ -7,6 +7,7 @@ Usage (from the repo root):
     python -m src.train --seed 0 --sigma 0.1                 # one network
     python -m src.train --seeds 0-19 --sigma 0.1             # 20 seeds, one after another
     python -m src.train --seed 0 --sigma 0.1 --steps 300     # quick smoke test
+    python -m src.train --seeds 0-19 --sigma 1.7 --bounded   # bounded activation (Dec 2) -> runs/bounded/
 """
 import argparse
 import os
@@ -16,7 +17,7 @@ import numpy as np
 import torch
 
 from src.task import TASK_CONFIG, make_trials
-from src.rnn import RNN_CONFIG, LeakyRNN, cosine_loss, trials_to_torch
+from src.rnn import RNN_CONFIG, LeakyRNN, bounded_config, cosine_loss, trials_to_torch
 
 TRAIN_CONFIG = dict(
     n_steps=10000,      # plan: ~5-10k; we check the plateau afterwards (see plateau_check)
@@ -27,6 +28,7 @@ TRAIN_CONFIG = dict(
     log_every=100,
     out_dir="runs",
 )
+BOUNDED_OUT_DIR = os.path.join("runs", "bounded")    # bounded runs never overwrite softplus runs
 
 
 def run_path(sigma, seed, out_dir=TRAIN_CONFIG["out_dir"]):
@@ -41,11 +43,11 @@ def plateau_check(losses, window=1000):
     return (prev - last) / prev
 
 
-def train_one(seed, sigma, cfg=TRAIN_CONFIG, device=None, verbose=True):
-    """Train one network. Returns (model, history dict). Also saves a checkpoint."""
+def train_one(seed, sigma, cfg=TRAIN_CONFIG, device=None, verbose=True, rnn_cfg=RNN_CONFIG):
+    """Train one network. Returns (model, history dict). Also saves a checkpoint (with its rnn_cfg)."""
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(seed)
-    model = LeakyRNN(RNN_CONFIG, seed=seed).to(device)
+    model = LeakyRNN(rnn_cfg, seed=seed).to(device)
     opt = torch.optim.Adam(model.parameters(), lr=cfg["lr"])
     task_rng = np.random.default_rng(10_000 + seed)                   # trial stream, separate from init
     noise_gen = torch.Generator(device=device).manual_seed(20_000 + seed)
@@ -73,7 +75,7 @@ def train_one(seed, sigma, cfg=TRAIN_CONFIG, device=None, verbose=True):
 
     history = dict(losses=np.array(losses), rates_end=np.array(rates), plateau=plateau_check(losses), seconds=time.time() - t0)
     os.makedirs(cfg["out_dir"], exist_ok=True)
-    torch.save(dict(state_dict=model.cpu().state_dict(), rnn_config=RNN_CONFIG, task_config=TASK_CONFIG,
+    torch.save(dict(state_dict=model.cpu().state_dict(), rnn_config=dict(rnn_cfg), task_config=TASK_CONFIG,
                     train_config=cfg, seed=seed, sigma=sigma, history=history),
                run_path(sigma, seed, cfg["out_dir"]))
     if verbose:
@@ -106,9 +108,15 @@ if __name__ == "__main__":
     p.add_argument("--sigma", type=float, default=TRAIN_CONFIG["sigma_train"])
     p.add_argument("--steps", type=int, default=TRAIN_CONFIG["n_steps"])
     p.add_argument("--lr", type=float, default=TRAIN_CONFIG["lr"])
+    p.add_argument("--bounded", action="store_true", help="bounded activation, r_max from the Dec 2 rule")
     args = p.parse_args()
     seeds = _parse_seeds(args.seeds or args.seed or "0")
     cfg = dict(TRAIN_CONFIG, n_steps=args.steps, lr=args.lr)
+    rnn_cfg = RNN_CONFIG
+    if args.bounded:
+        rnn_cfg = bounded_config(args.sigma)
+        cfg["out_dir"] = BOUNDED_OUT_DIR
+        print(f"bounded activation, r_max = {rnn_cfg['r_max']}, checkpoints in {cfg['out_dir']}/")
     for s in seeds:
         path = run_path(args.sigma, s, cfg["out_dir"])
         # Skip only if a run with the SAME number of steps exists (smoke tests get overwritten).
@@ -116,4 +124,4 @@ if __name__ == "__main__":
                 dict(n_steps=args.steps, lr=args.lr):
             print(f"skip {path} (exists, same steps and lr)")
             continue
-        train_one(s, args.sigma, cfg)
+        train_one(s, args.sigma, cfg, rnn_cfg=rnn_cfg)
