@@ -28,7 +28,7 @@ import torch
 import torch.nn.functional as Fn
 
 from src.task import make_trials
-from src.rnn import trials_to_torch
+from src.rnn import rate_fn, trials_to_torch
 
 FP_CONFIG = dict(
     n_init=256,          # initial states, sampled from trial trajectories
@@ -48,26 +48,39 @@ FP_CONFIG = dict(
 # ------------------------------------------------------------------------------------------------
 # Adapters: each network type exposes F(s), its trajectories, and a readout angle.
 # ------------------------------------------------------------------------------------------------
+def rate_prime(s, cfg):
+    """d rate / d x for the network's activation (src.rnn.rate_fn): softplus' = sigmoid;
+    bounded r_max tanh(softplus / r_max)' = (1 - tanh^2(softplus / r_max)) * sigmoid."""
+    act = cfg.get("activation", "softplus")
+    if act == "softplus":
+        return torch.sigmoid(s)
+    if act == "bounded":
+        return (1.0 - torch.tanh(Fn.softplus(s) / cfg["r_max"]) ** 2) * torch.sigmoid(s)
+    raise ValueError(f"unknown activation {act!r}")
+
+
 class RNNDynamics:
-    """LeakyRNN, state = x.  tau dx/dt = -x + W_rec softplus(x) + W_in u + b.  Evaluated in float64."""
+    """LeakyRNN, state = x.  tau dx/dt = -x + W_rec phi(x) + W_in u + b, phi = the network's own activation
+    (softplus, or the bounded option since Dec 2).  Evaluated in float64."""
 
     def __init__(self, model):
         self.m = model
+        self.cfg = model.cfg
         self.dtype = torch.float64
         g = lambda t: t.detach().double()
         self.W_rec, self.W_in, self.b = g(model.W_rec), g(model.W_in), g(model.b)
         self.W_out, self.b_out = g(model.W_out), g(model.b_out)
 
     def F(self, s, u=None):
-        drive = Fn.softplus(s) @ self.W_rec.T + self.b
+        drive = rate_fn(s, self.cfg) @ self.W_rec.T + self.b
         if u is not None:
             drive = drive + u @ self.W_in.T
         return -s + drive
 
     def jac(self, s):
-        """Batched Jacobian dF/ds at u = 0: -I + W_rec diag(sigmoid(s)). (K, N) -> (K, N, N)."""
+        """Batched Jacobian dF/ds at u = 0: -I + W_rec diag(phi'(s)). (K, N) -> (K, N, N)."""
         eye = torch.eye(s.shape[1], dtype=s.dtype)
-        return -eye + self.W_rec[None] * torch.sigmoid(s)[:, None, :]
+        return -eye + self.W_rec[None] * rate_prime(s, self.cfg)[:, None, :]
 
     @torch.no_grad()
     def trajectories(self, u):
@@ -76,7 +89,7 @@ class RNNDynamics:
     @torch.no_grad()
     def readout(self, s):
         """2-D output vector (doubled-angle space)."""
-        return Fn.softplus(s) @ self.W_out.T + self.b_out
+        return rate_fn(s, self.cfg) @ self.W_out.T + self.b_out
 
 
 class RingDynamics:
@@ -353,14 +366,17 @@ def describe(name, s, cfg=FP_CONFIG):
 
 def _self_test():
     from src.ring_network import RingNetwork, EQUIV_DRIVES
-    from src.rnn import LeakyRNN
+    from src.rnn import LeakyRNN, bounded_config
     torch.manual_seed(0)
 
-    # 1) Analytic Jacobians match autograd (ring and an untrained RNN, at random states).
+    # 1) Analytic Jacobians match autograd (ring, an untrained softplus RNN, and an untrained BOUNDED RNN at
+    #    states from far below to far above its ceiling r_max = 190: softplus(x) up to ~4 r_max).
     ring = RingDynamics(RingNetwork(0.035))
     rnn = RNNDynamics(LeakyRNN(seed=0))
+    rnn_b = RNNDynamics(LeakyRNN(bounded_config(1.7), seed=0))
     for dyn, s0 in [(ring, 13.0 + 5 * torch.rand(2, 200, dtype=torch.float64)),
-                    (rnn, torch.randn(2, 128, dtype=torch.float64))]:
+                    (rnn, torch.randn(2, 128, dtype=torch.float64)),
+                    (rnn_b, 250.0 * torch.randn(2, 128, dtype=torch.float64))]:
         Ja = dyn.jac(s0)
         for k in range(2):
             assert torch.allclose(Ja[k], jacobian_autograd(dyn, s0[k]), atol=1e-8)
