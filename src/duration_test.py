@@ -37,6 +37,12 @@ Usage (from the repo root, venv active):
     python -m src.duration_test --sigmas 1.7
     python -m src.duration_test --sigmas 4.9
     python -m src.duration_test --summarize runs/analysis/duration_ring.csv runs/analysis/duration_steps10000_sigma*.csv
+
+Bounded networks (Dec 3): the SAME rule applied to their own manipulation sweep gives k = +0.02 (all 40 hold at
+every sigma; median RMSE 5.6-6.0 deg, max 7.8 deg; clean slope -0.107 / -0.081 at sigma 1.7 / 4.9):
+    python -m src.duration_test --tag bounded --run-dir runs/bounded --primacy-k 0.02 --sigmas 1.7
+    python -m src.duration_test --tag bounded --run-dir runs/bounded --primacy-k 0.02 --sigmas 4.9
+    python -m src.duration_test --tag bounded --primacy-k 0.02 --summarize runs/analysis/duration_ring.csv runs/analysis/duration_bounded_sigma*.csv
 """
 import argparse
 import csv
@@ -245,7 +251,7 @@ def summarize(rows, tag, cfg=DUR_CONFIG):
                               label=f"hand-built ring (I0 = {g[0]['drive_value']:+.3f})")
         ax[0, j].axhline(0, color="gray", lw=0.8)
         ax[1, j].axhline(cfg["pvi_ratio"], color="gray", lw=0.8, ls=":", label="PVI (1.87)")
-        ax[0, j].set_title(f"{drive} drive" + (" (RNN k = +0.01)" if drive == "primacy" else " (RNN k = 0)"))
+        ax[0, j].set_title(f"{drive} drive (RNN k = {cfg['rnn_drives'][drive]:+g})")
         ax[1, j].set_xscale("log", base=2)
         ax[1, j].set_xticks(frames)
         ax[1, j].set_xticklabels([f"{f:g}" for f in frames])
@@ -349,13 +355,16 @@ if __name__ == "__main__":
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--ring", action="store_true", help="run the hand-built ring only")
     ap.add_argument("--summarize", nargs="+", default=None, help="CSV files to merge and summarize (no new runs)")
+    ap.add_argument("--primacy-k", type=float, default=None,
+                    help="RNN primacy drive k (default 0.01 = softplus rule; bounded networks: 0.02)")
     a = ap.parse_args()
     torch.set_grad_enabled(False)
+    cfg = DUR_CONFIG if a.primacy_k is None else dict(DUR_CONFIG, rnn_drives={"baseline": 0.0, "primacy": a.primacy_k})
     if a.self_test:
         _self_test(a.tag, a.run_dir)
     elif a.ring:
         summarize(run_ring(), "ring")
     elif a.summarize:
-        summarize(load_rows(a.summarize), a.tag)
+        summarize(load_rows(a.summarize), a.tag, cfg)
     else:
-        summarize(run_rnns(a.tag, a.sigmas, a.run_dir), a.tag)
+        summarize(run_rnns(a.tag, a.sigmas, a.run_dir, cfg), a.tag, cfg)
